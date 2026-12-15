@@ -1,13 +1,21 @@
+import html
 import io
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import quote_plus
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import pandas as pd
 import streamlit as st
+
+try:
+    from google import genai
+    from google.genai import types
+    HAS_GENAI = True
+except ImportError:
+    HAS_GENAI = False
 
 # -----------------------------------------------------------------------------
 # PAGE CONFIGURATION & STYLING
@@ -92,7 +100,7 @@ for _sec_label, _fids in CORPORATE_SECTORS.items():
 
 
 # -----------------------------------------------------------------------------
-# OPENALEX API & PARSING HELPERS
+# API KEYS & OPENALEX HELPERS
 # -----------------------------------------------------------------------------
 def get_api_key() -> str:
     key = ""
@@ -101,6 +109,15 @@ def get_api_key() -> str:
     except Exception:
         key = os.environ.get("OPENALEX_API_KEY", "")
     return st.session_state.get("user_api_key", key).strip()
+
+
+def get_gemini_api_key() -> str:
+    key = ""
+    try:
+        key = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:
+        key = os.environ.get("GEMINI_API_KEY", "")
+    return st.session_state.get("user_gemini_key", key).strip()
 
 
 def oa_get(endpoint: str, params: dict, api_key_override: str = "") -> dict:
@@ -252,11 +269,32 @@ def build_corporate_xray_links(company_name: str) -> dict[str, str]:
         '("Vendor Management" OR "Strategic Sourcing" OR "Content Acquisition" '
         'OR "R&D Procurement" OR "Indirect Procurement" OR "Information Services")'
     )
+    posts_query = (
+        f'(site:linkedin.com/posts OR site:linkedin.com/pulse) "{clean_co}" '
+        '("R&D" OR "research" OR "knowledge management" OR "clinical" OR "AI" OR "innovation")'
+    )
 
     return {
         "km_url": f"https://www.google.com/search?q={quote_plus(km_query)}",
         "rd_url": f"https://www.google.com/search?q={quote_plus(rd_query)}",
         "proc_url": f"https://www.google.com/search?q={quote_plus(proc_query)}",
+        "posts_url": f"https://www.google.com/search?q={quote_plus(posts_query)}",
+    }
+
+
+def build_person_public_links(person_name: str, company_name: str) -> dict[str, str]:
+    """Build safe, user-initiated Google X-Ray search links for an individual's public profile, posts & interviews."""
+    clean_p = person_name.replace('"', "").strip()
+    clean_co = company_name.replace('"', "").strip()
+
+    profile_q = f'site:linkedin.com/in "{clean_p}" "{clean_co}"'
+    posts_q = f'(site:linkedin.com/posts OR site:linkedin.com/pulse) "{clean_p}" "{clean_co}"'
+    talks_q = f'"{clean_p}" "{clean_co}" (interview OR keynote OR panel OR "R&D" OR strategy)'
+
+    return {
+        "profile_url": f"https://www.google.com/search?q={quote_plus(profile_q)}",
+        "posts_url": f"https://www.google.com/search?q={quote_plus(posts_q)}",
+        "talks_url": f"https://www.google.com/search?q={quote_plus(talks_q)}",
     }
 
 
@@ -340,6 +378,7 @@ def scan_corporate_decision_makers(
                     km_contacts.append(
                         {
                             "_sig": sig,
+                            "Author_ID": a_id,
                             "Contact Name": a_name,
                             "Corporate Email": em_found,
                             "Department / Unit Signal": clean_unit,
@@ -420,6 +459,7 @@ def scan_corporate_decision_makers(
 
             enriched_rows.append(
                 {
+                    "Author_ID": p["author_id"],
                     "R&D Lab Head / Influencer": lead_name,
                     "Corporate Email": p["email"],
                     "h-index": h_idx,
@@ -442,6 +482,7 @@ def scan_corporate_decision_makers(
     if not df_influencers.empty:
         ordered_cols = [
             "Rank",
+            "Author_ID",
             "R&D Lab Head / Influencer",
             "Corporate Email",
             "h-index",
@@ -469,11 +510,586 @@ def scan_corporate_decision_makers(
     }
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_person_recent_activity(
+    author_short_id: str,
+    lookback_days: int = 180,
+    api_key_str: str = "",
+) -> dict:
+    """
+    Pull an individual's recent publications & preprints from OpenAlex over the last 3-6 months
+    (with fallback to their latest 8 works if no publications fell inside the exact 90/180-day window).
+    """
+    if not author_short_id:
+        return {"recent_works": [], "window_label": "Manual / Non-Publishing Buyer", "used_fallback": False}
+
+    cutoff_date = (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    data = oa_get(
+        "/works",
+        {
+            "filter": f"authorships.author.id:{author_short_id},from_publication_date:{cutoff_date},is_paratext:false",
+            "sort": "publication_date:desc",
+            "per_page": 12,
+            "select": "id,doi,title,publication_date,type,primary_topic,primary_location,cited_by_count",
+        },
+        api_key_override=api_key_str,
+    )
+    results = data.get("results", [])
+    used_fallback = False
+
+    if not results:
+        used_fallback = True
+        data_fb = oa_get(
+            "/works",
+            {
+                "filter": f"authorships.author.id:{author_short_id},is_paratext:false",
+                "sort": "publication_date:desc",
+                "per_page": 8,
+                "select": "id,doi,title,publication_date,type,primary_topic,primary_location,cited_by_count",
+            },
+            api_key_override=api_key_str,
+        )
+        results = data_fb.get("results", [])
+
+    works_list = []
+    for w in results:
+        topic_name = ((w.get("primary_topic") or {}).get("display_name") or "").strip()
+        field_name = (((w.get("primary_topic") or {}).get("field") or {}).get("display_name") or "").strip()
+        venue_name = (((w.get("primary_location") or {}).get("source") or {}).get("display_name") or "").strip()
+        works_list.append(
+            {
+                "title": (w.get("title") or "Untitled Work").strip(),
+                "date": w.get("publication_date") or "",
+                "type": (w.get("type") or "article").replace("-", " ").title(),
+                "topic": topic_name,
+                "field": field_name,
+                "venue": venue_name,
+                "url": w.get("doi") or w.get("id") or "",
+                "citations": int(w.get("cited_by_count") or 0),
+            }
+        )
+
+    return {
+        "recent_works": works_list,
+        "window_label": f"Last {lookback_days} Days (since {cutoff_date})",
+        "used_fallback": used_fallback,
+    }
+
+
+def synthesize_executive_briefing_text(
+    person_name: str,
+    company_name: str,
+    role_title: str,
+    division_str: str,
+    h_index: int,
+    recent_works: list,
+    pasted_posts: str,
+    lookback_months: int,
+    gemini_key: str,
+) -> dict:
+    """
+    Generate structured 1-2 page sales & product briefing insights using Gemini (if API key present)
+    with a deterministic analytical fallback if no Gemini key is configured.
+    """
+    works_context_lines = []
+    for idx, w in enumerate(recent_works[:10], start=1):
+        works_context_lines.append(
+            f"{idx}. [{w['date']} | {w['type']}] {w['title']} (Topic: {w['topic']}; Venue: {w['venue']})"
+        )
+    works_block = "\n".join(works_context_lines) if works_context_lines else "No recent indexed publications."
+    posts_block = pasted_posts.strip() if pasted_posts.strip() else "No LinkedIn post text pasted by user."
+
+    # Deterministic fallback structure
+    topics_found = list(dict.fromkeys([w["topic"] for w in recent_works if w.get("topic")]))
+    fields_found = list(dict.fromkeys([w["field"] for w in recent_works if w.get("field")]))
+    venues_found = list(dict.fromkeys([w["venue"] for w in recent_works if w.get("venue")]))
+
+    fallback_priorities = []
+    if topics_found:
+        fallback_priorities.append(
+            f"Active R&D execution concentrated in {', '.join(topics_found[:3])} over the past {lookback_months} months."
+        )
+    if fields_found:
+        fallback_priorities.append(
+            f"Core disciplinary alignment spans {', '.join(fields_found[:3])}, requiring peer-reviewed benchmark literature and reference handbooks."
+        )
+    if pasted_posts.strip():
+        snippet = " ".join(pasted_posts.strip().split())[:220]
+        fallback_priorities.append(f"Recent social/executive commentary highlights focus on: \"{snippet}...\"")
+    if not fallback_priorities:
+        fallback_priorities.append(
+            f"Key decision stakeholder within {company_name} ({role_title}) overseeing knowledge/R&D workflows."
+        )
+
+    fallback_products = [
+        f"Flagship multidisciplinary & specialty journals covering {', '.join(fields_found[:2]) if fields_found else 'core corporate R&D domains'}.",
+        f"Applied protocols, reference eBooks, and translational review collections aligned with {topics_found[0] if topics_found else 'enterprise innovation'}.",
+        "Enterprise multi-user site license / token access tailored for corporate R&D and Knowledge Management teams.",
+    ]
+
+    topic_hook = topics_found[0] if topics_found else (division_str if division_str != "—" else "your team's R&D initiatives")
+    fallback_pitch = (
+        f"Dear {person_name}, we have been following {company_name}'s recent work in {topic_hook} and wanted to share how "
+        f"our peer-reviewed journals and specialized reference eBooks support corporate R&D teams accelerating translational breakthroughs. "
+        f"Would you or your Knowledge Management team be open to a brief 15-minute walkthrough of high-impact titles tailored to your group's current projects?"
+    )
+
+    fallback_questions = [
+        f"How does your team currently access full-text literature and reference protocols for {topic_hook}?",
+        "Are literature subscriptions managed centrally through Corporate Knowledge Management / Library Services, or via individual R&D lab budgets?",
+        "Which emerging therapeutic, AI, or engineering areas will require expanded journal or eBook coverage over the next two quarters?",
+    ]
+
+    if not (HAS_GENAI and gemini_key):
+        return {
+            "source_engine": "Structured Metadata Synthesis (Add Gemini API Key in sidebar for AI narrative)",
+            "executive_summary": (
+                f"{person_name} serves as a key {role_title} at {company_name}"
+                + (f" ({division_str})" if division_str and division_str != "—" else "")
+                + f". Based on recent activity over the last {lookback_months} months, their primary focus centers on "
+                + (f"{', '.join(topics_found[:3])}." if topics_found else "enterprise research and knowledge workflows.")
+            ),
+            "priorities": fallback_priorities,
+            "product_recommendations": fallback_products,
+            "outreach_pitch": fallback_pitch,
+            "discovery_questions": fallback_questions,
+            "venues_to_note": venues_found[:5],
+        }
+
+    prompt = f"""
+You are a B2B academic & scientific publishing sales strategist preparing a concise, executive 1-to-2 page account briefing for a sales and product team visiting {company_name} in India.
+
+Target Individual:
+- Name: {person_name}
+- Company: {company_name}
+- Role / Signal: {role_title}
+- Internal Division: {division_str}
+- OpenAlex h-index: {h_index}
+- Analysis Window: Last {lookback_months} months
+
+Recent Publications / Preprints (from OpenAlex):
+{works_block}
+
+Recent LinkedIn Posts / Public Commentary Pasted by Sales Rep:
+{posts_block}
+
+Produce a practical, factual briefing grounded ONLY in the evidence above (do not invent unpublished facts). Return your response using these exact section headers:
+
+### EXECUTIVE_SUMMARY
+(3-4 crisp sentences summarizing who this person is, their current R&D or knowledge-management focus over the last {lookback_months} months, and why they matter for journal/eBook adoption.)
+
+### TOP_PRIORITIES
+- (Bullet 1: Specific technical, clinical, AI, or knowledge-workflow priority evidenced in recent papers/posts)
+- (Bullet 2: Second priority or cross-functional trend)
+- (Bullet 3: Third priority or content consumption need)
+
+### PRODUCT_ALIGNMENT
+- (Bullet 1: Specific journal subject tier or flagship title type to position and why)
+- (Bullet 2: Specific reference eBook / methods / protocols collection to position and why)
+- (Bullet 3: Enterprise licensing / KM workflow angle)
+
+### OUTREACH_PITCH
+(A tailored, polite 3-4 sentence email/LinkedIn outreach message referencing their recent focus area without sounding creepy.)
+
+### DISCOVERY_QUESTIONS
+- (Question 1 for the sales/product meeting)
+- (Question 2 for the sales/product meeting)
+- (Question 3 for the sales/product meeting)
+"""
+
+    try:
+        client = genai.Client(api_key=gemini_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.3),
+        )
+        raw_md = response.text or ""
+
+        def _extract_sec(header: str) -> str:
+            pattern = rf"###\s*{header}\s*\n(.*?)(?=\n###\s*[A-Z_]+|\Z)"
+            m = re.search(pattern, raw_md, flags=re.DOTALL)
+            return m.group(1).strip() if m else ""
+
+        def _parse_bullets(block: str, default_list: list) -> list:
+            items = [
+                re.sub(r"^[-*•\d.)]+\s*", "", line).strip()
+                for line in block.splitlines()
+                if line.strip()
+            ]
+            return items if items else default_list
+
+        exec_sum = _extract_sec("EXECUTIVE_SUMMARY") or fallback_priorities[0]
+        prios = _parse_bullets(_extract_sec("TOP_PRIORITIES"), fallback_priorities)
+        prods = _parse_bullets(_extract_sec("PRODUCT_ALIGNMENT"), fallback_products)
+        pitch = _extract_sec("OUTREACH_PITCH") or fallback_pitch
+        quests = _parse_bullets(_extract_sec("DISCOVERY_QUESTIONS"), fallback_questions)
+
+        return {
+            "source_engine": "Gemini 2.5 Flash Executive Intelligence",
+            "executive_summary": exec_sum,
+            "priorities": prios[:4],
+            "product_recommendations": prods[:4],
+            "outreach_pitch": pitch,
+            "discovery_questions": quests[:4],
+            "venues_to_note": venues_found[:5],
+        }
+    except Exception as exc:
+        return {
+            "source_engine": f"Structured Metadata Synthesis (Gemini fallback: {str(exc)[:60]})",
+            "executive_summary": fallback_priorities[0],
+            "priorities": fallback_priorities,
+            "product_recommendations": fallback_products,
+            "outreach_pitch": fallback_pitch,
+            "discovery_questions": fallback_questions,
+            "venues_to_note": venues_found[:5],
+        }
+
+
+def build_individual_briefing_html(
+    person_name: str,
+    company_name: str,
+    company_sector: str,
+    role_title: str,
+    division_str: str,
+    email_str: str,
+    h_index: int,
+    lookback_months: int,
+    activity_bundle: dict,
+    briefing_data: dict,
+    person_links: dict,
+    pasted_posts_included: bool,
+) -> str:
+    """Render a clean, printable 1-2 page HTML/PDF Executive Briefing on a single decision-maker."""
+    esc = html.escape
+    today_str = datetime.now().strftime("%d %B %Y")
+    recent_works = activity_bundle.get("recent_works") or []
+    window_lbl = activity_bundle.get("window_label", f"Last {lookback_months} Months")
+    used_fb = activity_bundle.get("used_fallback", False)
+
+    prio_html = "".join([f"<li>{esc(p)}</li>" for p in briefing_data["priorities"]])
+    prod_html = "".join([f"<li>{esc(p)}</li>" for p in briefing_data["product_recommendations"]])
+    quest_html = "".join([f"<li>{esc(q)}</li>" for q in briefing_data["discovery_questions"]])
+
+    works_rows_html = ""
+    if recent_works:
+        for idx, w in enumerate(recent_works[:8], start=1):
+            w_title = esc(w["title"])
+            w_url = esc(w["url"])
+            title_cell = (
+                f'<a href="{w_url}" target="_blank" style="color:#1D4ED8;text-decoration:none;font-weight:600;">{w_title}</a>'
+                if w_url
+                else f"<strong>{w_title}</strong>"
+            )
+            works_rows_html += f"""
+            <tr>
+                <td>{idx}</td>
+                <td>{title_cell}<div style="font-size:10px;color:#64748B;">Topic: {esc(w['topic'] or '—')}</div></td>
+                <td>{esc(w['date'])}</td>
+                <td>{esc(w['type'])}</td>
+                <td>{esc(w['venue'] or '—')}</td>
+            </tr>
+            """
+    else:
+        works_rows_html = '<tr><td colspan="5" style="text-align:center;color:#64748B;">No OpenAlex publications indexed (briefing synthesized from role & pasted social commentary).</td></tr>'
+
+    fb_note = (
+        " <em>(Expanded to latest indexed papers as no works fell strictly inside the date cutoff)</em>"
+        if used_fb
+        else ""
+    )
+    source_badge = (
+        "OpenAlex Recent Works + Rep-Pasted LinkedIn Posts"
+        if pasted_posts_included
+        else "OpenAlex Recent Works & Preprints"
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Executive Decision-Maker Briefing — {esc(person_name)} ({esc(company_name)})</title>
+<style>
+  @page {{ size: A4; margin: 12mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #1E293B;
+    background: #F1F5F9;
+    margin: 0;
+    padding: 16px;
+    line-height: 1.45;
+  }}
+  .toolbar {{
+    max-width: 960px;
+    margin: 0 auto 12px auto;
+    background: #0F172A;
+    color: #F8FAFC;
+    padding: 10px 18px;
+    border-radius: 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+  }}
+  .print-btn {{
+    background: #2563EB;
+    color: #FFFFFF;
+    border: none;
+    padding: 8px 16px;
+    border-radius: 6px;
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  .sheet {{
+    max-width: 960px;
+    margin: 0 auto;
+    background: #FFFFFF;
+    border-radius: 10px;
+    box-shadow: 0 4px 18px rgba(15, 23, 42, 0.08);
+    overflow: hidden;
+  }}
+  .hero {{
+    background: linear-gradient(135deg, #0F172A 0%, #1E3A8A 65%, #0284C7 100%);
+    color: #FFFFFF;
+    padding: 22px 28px;
+  }}
+  .hero-tag {{
+    display: inline-block;
+    background: rgba(255,255,255,0.16);
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 6px;
+  }}
+  .hero h1 {{
+    margin: 0 0 4px 0;
+    font-size: 23px;
+    font-weight: 700;
+  }}
+  .hero-sub {{
+    margin: 0 0 10px 0;
+    font-size: 13.5px;
+    color: #DBEAFE;
+  }}
+  .hero-meta {{
+    border-top: 1px solid rgba(255,255,255,0.2);
+    padding-top: 8px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: #E0F2FE;
+  }}
+  .body-pad {{ padding: 22px 28px; }}
+  .kpi-row {{
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    margin-bottom: 18px;
+  }}
+  .kpi-card {{
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-top: 3px solid #1D4ED8;
+    border-radius: 7px;
+    padding: 9px 11px;
+  }}
+  .kpi-lbl {{ font-size: 9.5px; font-weight: 700; color: #64748B; text-transform: uppercase; }}
+  .kpi-val {{ font-size: 14px; font-weight: 700; color: #0F172A; margin-top: 2px; word-break: break-word; }}
+  .summary-box {{
+    background: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    border-left: 4px solid #1D4ED8;
+    border-radius: 7px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+    font-size: 13px;
+  }}
+  .two-col {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 18px;
+  }}
+  .panel {{
+    border: 1px solid #E2E8F0;
+    border-radius: 8px;
+    padding: 12px 15px;
+    background: #FFFFFF;
+  }}
+  .panel h3 {{
+    margin: 0 0 8px 0;
+    font-size: 13.5px;
+    color: #1E3A8A;
+    border-bottom: 1px solid #E2E8F0;
+    padding-bottom: 5px;
+  }}
+  .panel ul {{ margin: 0; padding-left: 17px; font-size: 12.2px; }}
+  .panel li {{ margin-bottom: 6px; }}
+  .pitch-box {{
+    background: #F0FDF4;
+    border: 1px solid #BBF7D0;
+    border-left: 4px solid #16A34A;
+    border-radius: 7px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+  }}
+  .pitch-box h3 {{ margin: 0 0 6px 0; font-size: 13.5px; color: #14532D; }}
+  .pitch-box p {{ margin: 0; font-size: 12.5px; font-style: italic; color: #1E293B; }}
+  h2.sec-head {{
+    font-size: 14.5px;
+    color: #0F172A;
+    margin: 18px 0 8px 0;
+    border-bottom: 2px solid #E2E8F0;
+    padding-bottom: 4px;
+  }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+    margin-bottom: 14px;
+  }}
+  th {{
+    background: #0F172A;
+    color: #FFFFFF;
+    text-align: left;
+    padding: 6px 8px;
+  }}
+  td {{
+    padding: 6px 8px;
+    border-bottom: 1px solid #E2E8F0;
+    vertical-align: top;
+  }}
+  tr:nth-child(even) {{ background: #F8FAFC; }}
+  .links-strip {{
+    display: flex;
+    gap: 10px;
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+  }}
+  .link-pill {{
+    background: #F1F5F9;
+    border: 1px solid #CBD5E1;
+    color: #0F172A;
+    padding: 5px 10px;
+    border-radius: 5px;
+    text-decoration: none;
+    font-size: 11px;
+    font-weight: 600;
+  }}
+  .footer {{
+    border-top: 1px solid #E2E8F0;
+    padding-top: 8px;
+    font-size: 10.5px;
+    color: #64748B;
+    display: flex;
+    justify-content: space-between;
+  }}
+  @media print {{
+    body {{ background: #FFFFFF; padding: 0; }}
+    .toolbar {{ display: none !important; }}
+    .sheet {{ box-shadow: none; border-radius: 0; max-width: 100%; }}
+  }}
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <span><strong>Executive Decision-Maker Briefing (1–2 Page Account Sheet)</strong> — Ready for Sales & Product Team</span>
+    <button class="print-btn" onclick="window.print()">🖨️ Print / Save as PDF</button>
+  </div>
+
+  <div class="sheet">
+    <div class="hero">
+      <div class="hero-tag">Individual Stakeholder Intelligence Brief • {esc(company_sector)}</div>
+      <h1>{esc(person_name)}</h1>
+      <p class="hero-sub">{esc(role_title)} at <strong>{esc(company_name)}</strong></p>
+      <div class="hero-meta">
+        <span>Evidence Window: <strong>{esc(window_lbl)}</strong> ({esc(source_badge)})</span>
+        <span>Prepared: <strong>{today_str}</strong></span>
+      </div>
+    </div>
+
+    <div class="body-pad">
+      <div class="kpi-row">
+        <div class="kpi-card">
+          <div class="kpi-lbl">Corporate Email</div>
+          <div class="kpi-val">{esc(email_str)}</div>
+        </div>
+        <div class="kpi-card" style="border-top-color:#0D9488;">
+          <div class="kpi-lbl">Research Impact</div>
+          <div class="kpi-val">{f"h-index: {h_index}" if h_index > 0 else "Non-Publishing Buyer"}</div>
+        </div>
+        <div class="kpi-card" style="border-top-color:#7C3AED;">
+          <div class="kpi-lbl">Recent Works Indexed</div>
+          <div class="kpi-val">{len(recent_works)} paper(s)</div>
+        </div>
+        <div class="kpi-card" style="border-top-color:#D97706;">
+          <div class="kpi-lbl">Department / Unit</div>
+          <div class="kpi-val" style="font-size:11.5px;">{esc(division_str[:65])}</div>
+        </div>
+      </div>
+
+      <div class="links-strip">
+        <a class="link-pill" href="{esc(person_links['profile_url'])}" target="_blank">🔗 LinkedIn Profile Search ↗</a>
+        <a class="link-pill" href="{esc(person_links['posts_url'])}" target="_blank">📝 Recent LinkedIn Posts Search ↗</a>
+        <a class="link-pill" href="{esc(person_links['talks_url'])}" target="_blank">🎙️ Interviews & Keynote Talks ↗</a>
+      </div>
+
+      <div class="summary-box">
+        <strong>Executive Focus Summary:</strong> {esc(briefing_data['executive_summary'])}
+      </div>
+
+      <div class="two-col">
+        <div class="panel">
+          <h3>🎯 Last {lookback_months}-Month Priorities & Focus Signals</h3>
+          <ul>{prio_html}</ul>
+        </div>
+        <div class="panel">
+          <h3>📚 Recommended Journals & eBooks to Position</h3>
+          <ul>{prod_html}</ul>
+        </div>
+      </div>
+
+      <div class="pitch-box">
+        <h3>✉️ Recommended Sales & Product Outreach Angle</h3>
+        <p>"{esc(briefing_data['outreach_pitch'])}"</p>
+      </div>
+
+      <div class="panel" style="margin-bottom:18px;">
+        <h3>💬 Key Discovery Questions for Your Sales / Product Meeting</h3>
+        <ul>{quest_html}</ul>
+      </div>
+
+      <h2 class="sec-head">📄 Recent Publications & Preprints Evidence ({esc(window_lbl)}){fb_note}</h2>
+      <table>
+        <thead>
+          <tr>
+            <th style="width:32px;">#</th>
+            <th>Publication / Preprint Title & Topic</th>
+            <th style="width:88px;">Date</th>
+            <th style="width:85px;">Type</th>
+            <th style="width:160px;">Journal / Source</th>
+          </tr>
+        </thead>
+        <tbody>
+          {works_rows_html}
+        </tbody>
+      </table>
+
+      <div class="footer">
+        <span>Generated via {esc(briefing_data['source_engine'])} • Compliant public-domain metadata & user-provided notes.</span>
+        <span>{esc(company_name)} • {today_str}</span>
+      </div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+
 def resolve_uploaded_company_name(raw_name: str, df_in_corps: pd.DataFrame, api_key_str: str = "") -> dict | None:
-    """
-    Match a user-uploaded company name first against cached Indian corporates in OpenAlex,
-    and fall back to OpenAlex's live /institutions search endpoint.
-    """
     q = raw_name.strip()
     if not q:
         return None
@@ -505,7 +1121,6 @@ def resolve_uploaded_company_name(raw_name: str, df_in_corps: pd.DataFrame, api_
                 "homepage_url": row["homepage_url"],
             }
 
-    # Live OpenAlex search fallback (prioritizing Indian companies)
     data = oa_get(
         "/institutions",
         {
@@ -572,9 +1187,13 @@ def build_batch_excel_bytes(df_companies_summary: pd.DataFrame, df_all_leads: pd
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_companies_summary.to_excel(writer, sheet_name="Account_Buyer_Summary", index=False)
         if not df_all_leads.empty:
-            df_all_leads.to_excel(writer, sheet_name="RD_Lab_Heads_Influencers", index=False)
+            df_all_leads.drop(columns=["Author_ID"], errors="ignore").to_excel(
+                writer, sheet_name="RD_Lab_Heads_Influencers", index=False
+            )
         if not df_all_km.empty:
-            df_all_km.to_excel(writer, sheet_name="KM_Library_IP_Contacts", index=False)
+            df_all_km.drop(columns=["Author_ID"], errors="ignore").to_excel(
+                writer, sheet_name="KM_Library_IP_Contacts", index=False
+            )
     return output.getvalue()
 
 
@@ -584,6 +1203,7 @@ def build_batch_excel_bytes(df_companies_summary: pd.DataFrame, df_all_leads: pd
 with st.sidebar:
     st.header("⚙️ Prospecting Settings")
     current_api_key = get_api_key()
+    current_gemini_key = get_gemini_api_key()
 
     with st.spinner("Loading Indian corporate R&D directory from OpenAlex..."):
         df_corps_india = fetch_indian_corporates(api_key_str=current_api_key)
@@ -617,12 +1237,21 @@ with st.sidebar:
             fetch_indian_corporates.clear()
             st.rerun()
 
-    with st.expander("🔑 Optional: OpenAlex API Key"):
+    with st.expander("🔑 API Keys (OpenAlex & Gemini)"):
         st.text_input(
-            "API Key (press Enter, then Refresh)",
+            "OpenAlex API Key (optional)",
             type="password",
             key="user_api_key",
         )
+        st.text_input(
+            "Gemini API Key (for AI 1–2 Page Briefings)",
+            type="password",
+            key="user_gemini_key",
+        )
+        if current_gemini_key:
+            st.success("Gemini API Key active.")
+        else:
+            st.caption("No Gemini key set — briefings will use structured metadata synthesis.")
 
 
 # -----------------------------------------------------------------------------
@@ -633,7 +1262,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-header">Identify senior R&D lab heads, internal business units, Knowledge Management contacts & buyer search routes across Indian corporates</div>',
+    '<div class="sub-header">Identify senior R&D lab heads, internal business units, Knowledge Management contacts & generate 1–2 page executive briefings</div>',
     unsafe_allow_html=True,
 )
 
@@ -645,7 +1274,7 @@ tab_single, tab_batch = st.tabs(
 )
 
 # =============================================================================
-# TAB 1: SINGLE CORPORATE ACCOUNT DEEP-DIVE
+# TAB 1: SINGLE CORPORATE ACCOUNT DEEP-DIVE + 1-2 PAGE INDIVIDUAL BRIEFING
 # =============================================================================
 with tab_single:
     if df_corps_india.empty:
@@ -714,31 +1343,37 @@ with tab_single:
 
             st.markdown("#### 🧭 One-Click Executive & Buyer Search Routes (Non-Publishing Gatekeepers)")
             xlinks = dm_result["xray_links"]
-            b1, b2, b3 = st.columns(3)
+            b1, b2, b3, b4 = st.columns(4)
             with b1:
                 st.link_button(
-                    "📚 Knowledge Management / Corporate Library Leads ↗",
+                    "📚 KM / Corporate Library ↗",
                     url=xlinks["km_url"],
                     use_container_width=True,
                     type="primary",
                 )
             with b2:
                 st.link_button(
-                    "🔬 VP / Director of R&D & Innovation Heads ↗",
+                    "🔬 VP / Director of R&D ↗",
                     url=xlinks["rd_url"],
                     use_container_width=True,
                 )
             with b3:
                 st.link_button(
-                    "💳 Procurement / Content Licensing & Vendor Leads ↗",
+                    "💳 Procurement / Licensing ↗",
                     url=xlinks["proc_url"],
+                    use_container_width=True,
+                )
+            with b4:
+                st.link_button(
+                    "📝 Company LinkedIn Posts ↗",
+                    url=xlinks["posts_url"],
                     use_container_width=True,
                 )
 
             if dm_result["divisions"]:
                 st.markdown("#### 🏢 Internal R&D Divisions & Business Units Detected in Papers")
                 pills_html = "".join(
-                    [f'<span class="division-pill">{div}</span>' for div in dm_result["divisions"]]
+                    [f'<span class="division-pill">{html.escape(div)}</span>' for div in dm_result["divisions"]]
                 )
                 st.markdown(pills_html, unsafe_allow_html=True)
 
@@ -746,7 +1381,7 @@ with tab_single:
             if not df_km_single.empty:
                 st.markdown(f"#### 📚 Knowledge Management / Library / IP / Medical Affairs Contacts ({co_name})")
                 st.dataframe(
-                    df_km_single,
+                    df_km_single.drop(columns=["Author_ID"], errors="ignore"),
                     use_container_width=True,
                     hide_index=True,
                     column_config={
@@ -759,17 +1394,16 @@ with tab_single:
             df_inf_single = dm_result["df_influencers"]
             if not df_inf_single.empty:
                 st.dataframe(
-                    df_inf_single,
+                    df_inf_single.drop(columns=["Author_ID"], errors="ignore"),
                     use_container_width=True,
                     hide_index=True,
-                    height=420,
+                    height=380,
                     column_config={
                         "LinkedIn Search": st.column_config.LinkColumn("LinkedIn", display_text="Find on LinkedIn ↗"),
                         "OpenAlex Profile": st.column_config.LinkColumn("OpenAlex", display_text="View Profile ↗"),
                     },
                 )
 
-                # Single-company multi-sheet Excel download
                 single_summary_df = pd.DataFrame(
                     [
                         {
@@ -798,10 +1432,165 @@ with tab_single:
                     data=excel_bytes,
                     file_name=f"Decision_Makers_{safe_co}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    type="primary",
                 )
             else:
                 st.info("No senior corresponding or last-author leads indexed in recent publications for this company.")
+
+            # -----------------------------------------------------------------
+            # 1–2 PAGE EXECUTIVE BRIEFING GENERATOR ON INDIVIDUAL STAKEHOLDER
+            # -----------------------------------------------------------------
+            st.divider()
+            st.markdown(f"### 📑 1–2 Page Executive Stakeholder Briefing ({co_name})")
+            st.caption(
+                "Select any R&D Lab Head or KM contact discovered above—or enter a Corporate Librarian / Knowledge Manager found via LinkedIn—to generate a 1–2 page sales & product briefing based on their last 3–6 months of activity."
+            )
+
+            person_choices = {}
+            if not df_inf_single.empty:
+                for _, r in df_inf_single.iterrows():
+                    lbl = f"🔬 {r['R&D Lab Head / Influencer']} (h-index {r['h-index']} • {r['Leadership Signal']})"
+                    person_choices[lbl] = {
+                        "author_id": str(r["Author_ID"]),
+                        "name": str(r["R&D Lab Head / Influencer"]),
+                        "role": str(r["Leadership Signal"]),
+                        "division": str(r["Internal Department / R&D Division"]),
+                        "email": str(r["Corporate Email"]),
+                        "h_index": int(r["h-index"]),
+                    }
+            if not df_km_single.empty:
+                for _, kr in df_km_single.iterrows():
+                    lbl = f"📚 {kr['Contact Name']} (KM / Library / IP Signal)"
+                    if lbl not in person_choices:
+                        person_choices[lbl] = {
+                            "author_id": str(kr.get("Author_ID") or ""),
+                            "name": str(kr["Contact Name"]),
+                            "role": "Knowledge Management / Information Services",
+                            "division": str(kr["Department / Unit Signal"]),
+                            "email": str(kr["Corporate Email"]),
+                            "h_index": 0,
+                        }
+
+            manual_entry_label = "➕ Enter Custom Buyer / Corporate Librarian (Found on LinkedIn)"
+            person_choices[manual_entry_label] = None
+
+            b_col1, b_col2 = st.columns([1.5, 1.0])
+            with b_col1:
+                selected_person_lbl = st.selectbox(
+                    "Select Decision-Maker / Stakeholder:",
+                    options=list(person_choices.keys()),
+                    index=0,
+                    key="briefing_person_select",
+                )
+            with b_col2:
+                lookback_choice = st.radio(
+                    "Activity Lookback Window:",
+                    options=["Last 6 Months (180 Days)", "Last 3 Months (90 Days)"],
+                    index=0,
+                    horizontal=True,
+                )
+            lookback_months = 6 if "6 Months" in lookback_choice else 3
+            lookback_days = 180 if lookback_months == 6 else 90
+
+            chosen_meta = person_choices[selected_person_lbl]
+            if chosen_meta is None:
+                mc1, mc2, mc3 = st.columns(3)
+                with mc1:
+                    target_person_name = st.text_input("Stakeholder Full Name:", placeholder="e.g. Ananya Sharma")
+                with mc2:
+                    target_person_role = st.text_input("Job Title / Role:", value="Head of Knowledge Management")
+                with mc3:
+                    target_person_email = st.text_input("Corporate Email (if known):", value="—")
+                target_author_id = ""
+                target_division = target_person_role
+                target_h_index = 0
+            else:
+                target_person_name = chosen_meta["name"]
+                target_person_role = chosen_meta["role"]
+                target_person_email = chosen_meta["email"]
+                target_author_id = chosen_meta["author_id"]
+                target_division = chosen_meta["division"]
+                target_h_index = chosen_meta["h_index"]
+
+            if target_person_name.strip():
+                p_links = build_person_public_links(target_person_name, co_name)
+                lk1, lk2, lk3 = st.columns(3)
+                with lk1:
+                    st.link_button(
+                        f"🔗 Find {target_person_name} on LinkedIn ↗",
+                        url=p_links["profile_url"],
+                        use_container_width=True,
+                    )
+                with lk2:
+                    st.link_button(
+                        f"📝 Search {target_person_name}'s Public Posts ↗",
+                        url=p_links["posts_url"],
+                        use_container_width=True,
+                    )
+                with lk3:
+                    st.link_button(
+                        f"🎙️ Search Interviews / Talks ↗",
+                        url=p_links["talks_url"],
+                        use_container_width=True,
+                    )
+
+                pasted_linkedin_posts = st.text_area(
+                    "📋 Optional: Paste Recent LinkedIn Posts / About Summary (Copied from their public profile):",
+                    placeholder="Paste 2–5 recent LinkedIn posts, articles, or profile summary notes here so the briefing incorporates their exact words and current priorities...",
+                    height=115,
+                    key="pasted_posts_box",
+                )
+
+                if st.button("✨ Generate 1–2 Page Executive Briefing", type="primary"):
+                    with st.spinner(f"Analyzing last {lookback_months} months of activity & building briefing for {target_person_name}..."):
+                        act_bundle = fetch_person_recent_activity(
+                            author_short_id=target_author_id,
+                            lookback_days=lookback_days,
+                            api_key_str=current_api_key,
+                        )
+                        brief_synthesis = synthesize_executive_briefing_text(
+                            person_name=target_person_name.strip(),
+                            company_name=co_name,
+                            role_title=target_person_role.strip() or "R&D / Knowledge Stakeholder",
+                            division_str=target_division,
+                            h_index=target_h_index,
+                            recent_works=act_bundle["recent_works"],
+                            pasted_posts=pasted_linkedin_posts,
+                            lookback_months=lookback_months,
+                            gemini_key=current_gemini_key,
+                        )
+                        brief_html = build_individual_briefing_html(
+                            person_name=target_person_name.strip(),
+                            company_name=co_name,
+                            company_sector=co_sector,
+                            role_title=target_person_role.strip() or "R&D / Knowledge Stakeholder",
+                            division_str=target_division,
+                            email_str=target_person_email.strip() or "—",
+                            h_index=target_h_index,
+                            lookback_months=lookback_months,
+                            activity_bundle=act_bundle,
+                            briefing_data=brief_synthesis,
+                            person_links=p_links,
+                            pasted_posts_included=bool(pasted_linkedin_posts.strip()),
+                        )
+                        st.session_state["latest_individual_brief_html"] = brief_html
+                        st.session_state["latest_individual_brief_name"] = target_person_name.strip()
+
+                if st.session_state.get("latest_individual_brief_html"):
+                    b_person_slug = re.sub(
+                        r"[^A-Za-z0-9]+", "_", st.session_state.get("latest_individual_brief_name", "Stakeholder")
+                    ).strip("_")[:35]
+                    st.download_button(
+                        label=f"📥 Download 1–2 Page Executive Briefing — {st.session_state['latest_individual_brief_name']} (Print / PDF Ready)",
+                        data=st.session_state["latest_individual_brief_html"].encode("utf-8"),
+                        file_name=f"Executive_Briefing_{b_person_slug}.html",
+                        mime="text/html",
+                        type="primary",
+                    )
+                    st.components.v1.html(
+                        st.session_state["latest_individual_brief_html"],
+                        height=820,
+                        scrolling=True,
+                    )
 
 
 # =============================================================================
